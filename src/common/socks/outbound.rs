@@ -72,7 +72,7 @@ impl OutboundDialer {
                         .await
                     })
                     .await
-                    .context("encrypted DNS TCP dial timeout")?
+                    .context("DNS TCP dial timeout")?
                 }
                 Target::Domain { .. } => {
                     dial_tcp_with_policy(

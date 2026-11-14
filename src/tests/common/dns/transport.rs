@@ -223,7 +223,8 @@ async fn tcp_handles_fragmented_and_pipelined_queries_udp_restores_ids_and_relea
     }
     drop(tcp);
     let udp = resolver.open_udp();
-    let address = crate::protocol::encode_target(&"127.0.0.1:53".parse().unwrap()).unwrap();
+    let address =
+        crate::protocol::test_support::addressed_datagram(&"127.0.0.1:53".parse().unwrap(), b"");
     for id in 20..28 {
         assert!(udp.send(&address, &request("udp.test.", id).to_vec().unwrap()));
     }
