@@ -86,7 +86,7 @@ async fn blocked_download_retains_only_the_payload_and_still_cancels_or_times_ou
         assert!(socket.send(&probe, &mut UdpSendState::default()).await);
         let (_, source) = peer.recv_from(&mut [0; 16]).await.unwrap();
         peer.connect(source).await.unwrap();
-        let mut target = UdpTarget::Network(socket);
+        let mut target = Some(UdpTarget::Network(socket));
         let (stream, mut downstream) = tokio::io::duplex(1);
         let (reader, writer) = tokio::io::split(stream);
         let mut input = UdpTunnel::stream(
@@ -107,7 +107,6 @@ async fn blocked_download_retains_only_the_payload_and_still_cancels_or_times_ou
             &mut target,
             cancel.clone(),
             input_cancel,
-            CancellationToken::new(),
             &mut buffer,
         ));
         if timeout {

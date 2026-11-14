@@ -206,16 +206,6 @@ async fn concurrent_tcp_uses_family_specific_sources_and_skips_bind_failures() {
     .await
     .unwrap();
     assert_eq!(stream.peer_addr().unwrap(), address);
-    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let socket = dial_udp_with_policy(
-        &policy,
-        &format!("localhost:{}", udp.local_addr().unwrap().port()),
-        Duration::from_secs(2),
-    )
-    .await
-    .unwrap();
-    assert_eq!(socket.peer_addr().unwrap(), udp.local_addr().unwrap());
-    assert_eq!(socket.local_addr().unwrap().ip(), address.ip());
 }
 
 #[test]

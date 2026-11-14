@@ -39,7 +39,7 @@ async fn direct_socket_shares_source_port_and_reports_actual_reply_source() {
         let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let socket = OutboundUdpSocket::Direct(
-            DirectUdpSocket::bind(&"127.0.0.1".into(), Duration::from_secs(1)).unwrap(),
+            DirectUdpSocket::bind(&"127.0.0.1".into(), Duration::from_secs(1), None).unwrap(),
         );
         let mut state = UdpSendState::default();
         let mut source = None;
@@ -68,6 +68,36 @@ async fn direct_socket_shares_source_port_and_reports_actual_reply_source() {
 }
 
 #[tokio::test]
+async fn direct_domain_cache_uses_the_configured_resolver_and_preferred_family() {
+    let dns = crate::common::dns::tests::TestServer::new("https").await;
+    let peer = UdpSocket::bind("[::1]:0").await.unwrap();
+    let address = peer.local_addr().unwrap();
+    let policy = DialPolicy::DualStack {
+        v4: None,
+        v6: None,
+        preference: crate::common::AddressPreference::Ipv6,
+        tcp_concurrent: false,
+    };
+    let socket = OutboundUdpSocket::Direct(
+        DirectUdpSocket::bind(&policy, Duration::from_secs(2), Some(dns.resolver(&[]))).unwrap(),
+    );
+    let mut state = UdpSendState::default();
+    for host in ["direct-endpoint.invalid", "DIRECT-ENDPOINT.INVALID"] {
+        let target = Target::domain(host, address.port()).unwrap();
+        let packet = addressed_datagram(&target, b"udp");
+        assert!(socket.send(&packet, &mut state).await);
+        let mut received = [0; 3];
+        let (size, _) = tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&received[..size], b"udp");
+    }
+    assert_eq!(state.endpoints.len(), 1);
+    assert_eq!(state.endpoints[0].address, address);
+}
+
+#[tokio::test]
 async fn direct_domain_endpoints_stay_fixed_across_alternating_targets() {
     let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -76,7 +106,8 @@ async fn direct_domain_endpoints_stay_fixed_across_alternating_targets() {
         .await
         .unwrap();
     let alternate_addr = alternate.local_addr().unwrap();
-    let socket = DirectUdpSocket::bind(&DialPolicy::default(), Duration::from_secs(1)).unwrap();
+    let socket =
+        DirectUdpSocket::bind(&DialPolicy::default(), Duration::from_secs(1), None).unwrap();
     let mut endpoints = VecDeque::new();
     let mut resolutions = 0;
     let mut source = None;
@@ -118,7 +149,8 @@ async fn direct_domain_endpoints_stay_fixed_across_alternating_targets() {
     }
     assert_eq!(resolutions, 3);
 
-    let fresh = DirectUdpSocket::bind(&DialPolicy::default(), Duration::from_secs(1)).unwrap();
+    let fresh =
+        DirectUdpSocket::bind(&DialPolicy::default(), Duration::from_secs(1), None).unwrap();
     let target = Target::domain("first.test", first_addr.port()).unwrap();
     assert!(
         fresh
@@ -142,7 +174,7 @@ async fn direct_domain_endpoints_stay_fixed_across_alternating_targets() {
 async fn direct_endpoint_cache_evicts_only_the_least_recently_used_on_success() {
     let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let address = peer.local_addr().unwrap();
-    let socket = DirectUdpSocket::bind(&"127.0.0.1".into(), Duration::from_secs(1)).unwrap();
+    let socket = DirectUdpSocket::bind(&"127.0.0.1".into(), Duration::from_secs(1), None).unwrap();
     let mut endpoints = VecDeque::new();
     let mut resolutions = 0;
     for index in 0..DIRECT_UDP_ENDPOINT_CAPACITY {
@@ -161,7 +193,7 @@ async fn direct_endpoint_cache_evicts_only_the_least_recently_used_on_success() 
     assert!(
         !socket
             .send(failed.clone(), b"", &mut endpoints, async |_, _| {
-                Err(ErrorKind::NotFound.into())
+                Err(io::Error::from(ErrorKind::NotFound).into())
             })
             .await
     );
@@ -214,7 +246,8 @@ async fn direct_endpoints_retry_only_after_a_miss_or_permanent_family_failure() 
         .unwrap();
     let v6_addr = v6.local_addr().unwrap();
     let target = Target::domain("dual.test", v4_addr.port()).unwrap();
-    let socket = DirectUdpSocket::bind(&DialPolicy::default(), Duration::from_secs(1)).unwrap();
+    let socket =
+        DirectUdpSocket::bind(&DialPolicy::default(), Duration::from_secs(1), None).unwrap();
     let mut endpoints = VecDeque::new();
     assert!(
         socket
@@ -276,7 +309,8 @@ async fn direct_endpoints_retry_only_after_a_miss_or_permanent_family_failure() 
 
 #[tokio::test]
 async fn direct_domain_miss_is_retryable_after_timeout_or_unavailable_family() {
-    let socket = DirectUdpSocket::bind(&"127.0.0.1".into(), Duration::from_millis(20)).unwrap();
+    let socket =
+        DirectUdpSocket::bind(&"127.0.0.1".into(), Duration::from_millis(20), None).unwrap();
     let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let v4 = peer.local_addr().unwrap();
     let v6 = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), v4.port());

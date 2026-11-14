@@ -117,7 +117,7 @@ pub(crate) async fn dial_tcp_with_policy(
         .context("common::util::dial_tcp_from_local_ip: dial timeout")?
 }
 
-async fn connect_tcp_candidates(
+pub(super) async fn connect_tcp_candidates(
     policy: &DialPolicy,
     addresses: Vec<SocketAddr>,
 ) -> Result<TcpStream> {

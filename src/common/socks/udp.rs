@@ -6,19 +6,23 @@
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use socket2::{Domain, Protocol, Socket, Type};
-use tokio::net::{TcpStream, UdpSocket, lookup_host};
+use tokio::net::{TcpStream, UdpSocket};
 
-use crate::common::DialPolicy;
+use crate::common::dns::DnsResolver;
+use crate::common::network::filter_addrs_for_family;
+use crate::common::{AddressFamily, DialPolicy};
 use crate::protocol::{
     TARGET_MAX_ENCODED_LEN, Target, UDP_PACKET_MAX, decode_target, encode_target_into,
 };
 use crate::transport::get_udp_buffer;
 
+use super::outbound::resolve_host;
 use super::protocol::{unwrap_socks_datagram, wrap_socks_datagram};
 
 const DIRECT_UDP_ENDPOINT_CAPACITY: usize = 64;
@@ -55,7 +59,7 @@ impl OutboundUdpSocket {
                         address,
                         &datagram[offset..],
                         &mut state.endpoints,
-                        async |host, port| Ok(lookup_host((host, port)).await?.collect()),
+                        async |host, port| resolve_host(host, port, socket.dns.as_ref()).await,
                     )
                     .await
             }
@@ -91,6 +95,8 @@ pub(crate) struct DirectUdpSocket {
     v4: Option<DirectFamily>,
     v6: Option<DirectFamily>,
     timeout: Duration,
+    policy: DialPolicy,
+    dns: Option<Arc<DnsResolver>>,
 }
 
 struct DirectFamily {
@@ -99,7 +105,11 @@ struct DirectFamily {
 }
 
 impl DirectUdpSocket {
-    pub(super) fn bind(policy: &DialPolicy, timeout: Duration) -> Result<Self> {
+    pub(super) fn bind(
+        policy: &DialPolicy,
+        timeout: Duration,
+        dns: Option<Arc<DnsResolver>>,
+    ) -> Result<Self> {
         let bind = |wildcard| {
             if !policy.accepts(wildcard) {
                 return Ok(None);
@@ -131,6 +141,8 @@ impl DirectUdpSocket {
             v4: v4.ok().flatten(),
             v6: v6.ok().flatten(),
             timeout,
+            policy: policy.clone(),
+            dns,
         })
     }
 
@@ -149,7 +161,7 @@ impl DirectUdpSocket {
         target: Target,
         payload: &[u8],
         endpoints: &mut VecDeque<DirectUdpEndpoint>,
-        resolve: impl AsyncFnOnce(&str, u16) -> io::Result<Vec<SocketAddr>>,
+        resolve: impl AsyncFnOnce(&str, u16) -> Result<Vec<SocketAddr>>,
     ) -> bool {
         async fn send_to(socket: &UdpSocket, payload: &[u8], address: SocketAddr) -> bool {
             matches!(socket.send_to(payload, address).await, Ok(size) if size == payload.len())
@@ -180,7 +192,9 @@ impl DirectUdpSocket {
             let Ok(addresses) = resolve(&host, port).await else {
                 return false;
             };
-            for address in addresses {
+            for address in
+                filter_addrs_for_family(addresses.into_iter(), &self.policy, AddressFamily::Any)
+            {
                 if let Some(socket) = self.live_socket(address)
                     && send_to(socket, payload, address).await
                 {
