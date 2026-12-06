@@ -12,18 +12,20 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use crate::telemetry::local::{self, Listener, Stream};
-use crate::telemetry::{Hello, ServerMessage, TELEMETRY_PROTOCOL};
+use crate::telemetry::{DnsSnapshot, Hello, ServerMessage, TELEMETRY_PROTOCOL};
 
 use super::MAX_CLIENTS;
 use super::frame::write_frame;
 use super::registry::{DiscoveredInstance, RegistryEntry, registry_path};
+
+type DnsSnapshotSource = Arc<dyn Fn() -> Option<DnsSnapshot> + Send + Sync>;
 
 pub(crate) struct TelemetryServer {
     listener: Listener,
     pub(super) endpoint: String,
     descriptor: Arc<crate::telemetry::wire::InstanceDescriptor>,
     stats: Arc<crate::transport::Stats>,
-    dns: Option<Arc<crate::common::dns::DnsResolver>>,
+    dns: Option<DnsSnapshotSource>,
     clients: Arc<Semaphore>,
     pub(super) registry_path: PathBuf,
 }
@@ -74,8 +76,11 @@ impl TelemetryServer {
         })
     }
 
-    pub(crate) fn with_dns(mut self, dns: Option<Arc<crate::common::dns::DnsResolver>>) -> Self {
-        self.dns = dns;
+    pub(crate) fn with_dns(
+        mut self,
+        snapshot: impl Fn() -> Option<DnsSnapshot> + Send + Sync + 'static,
+    ) -> Self {
+        self.dns = Some(Arc::new(snapshot));
         self
     }
 
@@ -116,7 +121,7 @@ async fn serve_client(
     stream: Stream,
     descriptor: Arc<crate::telemetry::wire::InstanceDescriptor>,
     stats: Arc<crate::transport::Stats>,
-    dns: Option<Arc<crate::common::dns::DnsResolver>>,
+    dns: Option<DnsSnapshotSource>,
     shutdown: CancellationToken,
 ) -> Result<()> {
     let (mut reader, mut writer) = tokio::io::split(stream);
@@ -136,7 +141,7 @@ async fn serve_client(
             read = reader.read(&mut discard) => { if read? == 0 { return Ok(()); } },
             _ = ticks.tick() => {
                 let mut snapshot = stats.snapshot();
-                snapshot.dns = dns.as_ref().map(|resolver| resolver.snapshot());
+                snapshot.dns = dns.as_ref().and_then(|snapshot| snapshot());
                 write_frame(&mut writer, &ServerMessage::Snapshot(snapshot)).await?;
             }
         }

@@ -28,6 +28,7 @@ use crate::common::{AddressPreference, DialPolicy, dial_tcp_candidates};
 use crate::protocol::{
     TARGET_MAX_ENCODED_LEN, Target, UDP_PACKET_MAX, decode_target, encode_target_into,
 };
+use crate::telemetry::DnsSnapshot;
 use crate::vector::{BoxReader, BoxWriter};
 
 use config::{Config, Profile, Strategy};
@@ -115,6 +116,19 @@ impl WireGuard {
             self.tunnels.len(),
             self.strategy.name()
         )
+    }
+
+    pub(crate) fn dns_snapshot(&self) -> Option<DnsSnapshot> {
+        let resolvers = self
+            .tunnels
+            .iter()
+            .filter_map(|tunnel| tunnel.live.get().and_then(|live| live.dns.as_ref()));
+        let latest = resolvers.clone().max_by_key(|dns| dns.last_reply_order())?;
+        let mut snapshot = latest.snapshot();
+        for dns in resolvers.filter(|dns| !Arc::ptr_eq(dns, latest)) {
+            snapshot.add_resolver_counts(&dns.snapshot());
+        }
+        Some(snapshot)
     }
 
     pub(crate) fn start(&self, shutdown: &CancellationToken) {

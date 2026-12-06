@@ -23,9 +23,14 @@ impl Egress {
             self.config.endpoint(),
             self.forward.stats.clone(),
         ) {
-            Ok(server) => Some(tokio::spawn(
-                server.with_dns(self.forward.dns.clone()).run(stop.clone()),
-            )),
+            Ok(server) => {
+                let forward = self.forward.clone();
+                Some(tokio::spawn(
+                    server
+                        .with_dns(move || forward.dns_snapshot())
+                        .run(stop.clone()),
+                ))
+            }
             Err(error) => {
                 self.forward
                     .logger

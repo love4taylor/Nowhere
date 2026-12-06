@@ -59,6 +59,16 @@ impl Drop for ActiveFlow {
 }
 
 impl Forwarder {
+    pub(crate) fn dns_snapshot(&self) -> Option<crate::telemetry::DnsSnapshot> {
+        if let Some(dns) = &self.dns {
+            return Some(dns.snapshot());
+        }
+        match &self.outbound {
+            Outlet::WireGuard(outlet) => outlet.dns_snapshot(),
+            _ => None,
+        }
+    }
+
     pub(crate) async fn serve(
         self: Arc<Self>,
         incoming: Incoming,

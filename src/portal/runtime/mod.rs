@@ -52,9 +52,10 @@ impl Portal {
             forward.stats.clone(),
         ) {
             Ok(server) => {
+                let forward = forward.clone();
                 observation.spawn(
                     server
-                        .with_dns(forward.dns.clone())
+                        .with_dns(move || forward.dns_snapshot())
                         .run(telemetry_stop.clone()),
                 );
             }

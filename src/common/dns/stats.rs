@@ -10,6 +10,7 @@ use crate::telemetry::DnsSnapshot;
 use super::DnsResolver;
 
 const NONE: usize = usize::MAX;
+static REPLY_ORDER: AtomicU64 = AtomicU64::new(1);
 
 pub(super) struct Counters {
     pub(super) queries: AtomicU64,
@@ -24,6 +25,7 @@ pub(super) struct Counters {
     pub(super) tcp_queries: AtomicU64,
     pub(super) udp_queries: AtomicU64,
     last_upstream: AtomicUsize,
+    last_reply_order: AtomicU64,
 }
 
 impl Default for Counters {
@@ -41,6 +43,7 @@ impl Default for Counters {
             tcp_queries: AtomicU64::new(0),
             udp_queries: AtomicU64::new(0),
             last_upstream: AtomicUsize::new(NONE),
+            last_reply_order: AtomicU64::new(0),
         }
     }
 }
@@ -48,6 +51,10 @@ impl Default for Counters {
 impl DnsResolver {
     pub(super) fn record_winner(&self, index: usize) {
         let previous = self.counters.last_upstream.swap(index, Ordering::Relaxed);
+        self.counters.last_reply_order.fetch_max(
+            REPLY_ORDER.fetch_add(1, Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
         if previous != NONE && previous != index {
             self.counters
                 .upstream_switches
@@ -58,6 +65,10 @@ impl DnsResolver {
                 .fallback_replies
                 .fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    pub(crate) fn last_reply_order(&self) -> u64 {
+        self.counters.last_reply_order.load(Ordering::Relaxed)
     }
 
     pub(crate) fn snapshot(&self) -> DnsSnapshot {
@@ -89,5 +100,26 @@ impl DnsResolver {
             last_upstream: (last != NONE).then_some(last),
             upstreams,
         }
+    }
+}
+
+impl DnsSnapshot {
+    pub(crate) fn add_resolver_counts(&mut self, other: &Self) {
+        self.queries = self.queries.saturating_add(other.queries);
+        self.cache_hits = self.cache_hits.saturating_add(other.cache_hits);
+        self.stale_hits = self.stale_hits.saturating_add(other.stale_hits);
+        self.cache_misses = self.cache_misses.saturating_add(other.cache_misses);
+        self.deduplicated = self.deduplicated.saturating_add(other.deduplicated);
+        self.refreshes = self.refreshes.saturating_add(other.refreshes);
+        self.failures = self.failures.saturating_add(other.failures);
+        self.fallback_replies = self.fallback_replies.saturating_add(other.fallback_replies);
+        self.upstream_switches = self
+            .upstream_switches
+            .saturating_add(other.upstream_switches);
+        self.tcp_queries = self.tcp_queries.saturating_add(other.tcp_queries);
+        self.udp_queries = self.udp_queries.saturating_add(other.udp_queries);
+        self.cache_entries = self.cache_entries.saturating_add(other.cache_entries);
+        self.cache_bytes = self.cache_bytes.saturating_add(other.cache_bytes);
+        self.in_flight = self.in_flight.saturating_add(other.in_flight);
     }
 }

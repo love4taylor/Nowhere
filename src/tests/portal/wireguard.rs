@@ -219,4 +219,45 @@ async fn uses_the_selected_tunnels_cache_and_manual_dns_takes_priority() {
             [expected.parse().unwrap()]
         );
     }
+
+    second
+        .dns
+        .as_ref()
+        .unwrap()
+        .lookup_ip("other.test", 443)
+        .await
+        .unwrap();
+    let first_stats = first.dns.as_ref().unwrap().snapshot();
+    let second_stats = second.dns.as_ref().unwrap().snapshot();
+    let profile = Arc::new(profile);
+    let tunnels = [first, second]
+        .into_iter()
+        .map(|live| {
+            let cell = OnceCell::new();
+            assert!(cell.set(live).is_ok());
+            Arc::new(Tunnel {
+                profile: profile.clone(),
+                policy: policy.clone(),
+                manual_dns: None,
+                profile_dns: None,
+                stop: CancellationToken::new(),
+                live: cell,
+                observation: Mutex::new(Observation::default()),
+            })
+        })
+        .collect();
+    let outlet = WireGuard {
+        tunnels,
+        strategy: Strategy::Fallback,
+        probe: None,
+    };
+    let stats = outlet.dns_snapshot().unwrap();
+    assert_eq!(stats.queries, first_stats.queries + second_stats.queries);
+    assert_eq!(
+        stats.cache_hits,
+        first_stats.cache_hits + second_stats.cache_hits
+    );
+    assert_eq!(stats.upstreams, second_stats.upstreams);
+    assert_eq!(stats.last_upstream, second_stats.last_upstream);
+    assert_eq!(outlet.dns_snapshot().unwrap(), stats);
 }

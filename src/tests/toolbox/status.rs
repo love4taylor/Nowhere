@@ -31,13 +31,14 @@ async fn dns_statistics_round_trip_through_ipc_without_extra_queries() {
     let resolver = upstream.resolver(&[]);
     for role in [InstanceRole::Portal, InstanceRole::Egress] {
         let initial = resolver.snapshot();
+        let source = resolver.clone();
         let server = crate::telemetry::TelemetryServer::bind(
             role,
             "127.0.0.1:2000",
             Arc::new(crate::transport::Stats::default()),
         )
         .unwrap()
-        .with_dns(Some(resolver.clone()));
+        .with_dns(move || Some(source.snapshot()));
         let discovered = server.discovered();
         let stop = tokio_util::sync::CancellationToken::new();
         let task = tokio::spawn(server.run(stop.clone()));

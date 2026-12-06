@@ -219,6 +219,11 @@ the sample twice. A new instance ID identifies a new process lifetime.
 
 ### DNS statistics
 
+Portal publishes the explicit `dns=` resolver's statistics when configured.
+For WireGuard profile DNS, counters and cache usage total the initialized
+resolvers, and upstream details describe the resolver with the latest upstream
+reply. Status reads these statistics passively.
+
 | Field inside `dns` | Meaning |
 |---|---|
 | `hijack` | Whether TCP/UDP target port 53 is intercepted |
