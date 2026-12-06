@@ -433,34 +433,23 @@ async fn send(socket: &UdpSocket, packets: &[Datagram]) {
         let mut pending = packets;
         let mut use_gso = true;
         while pending.len() > 1 {
-            if use_gso {
-                let count = gso_segments(pending);
-                if count >= 4 {
-                    let result = socket
-                        .async_io(tokio::io::Interest::WRITABLE, || {
-                            send_gso(socket, &pending[..count])
-                        })
-                        .await;
-                    match result {
-                        Ok(()) => {
-                            pending = &pending[count..];
-                            continue;
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                        // Retry as separate datagrams if the route or kernel cannot offload.
-                        Err(_) => use_gso = false,
-                    }
-                }
-            }
             match socket
-                .async_io(tokio::io::Interest::WRITABLE, || sendmmsg(socket, pending))
+                .async_io(tokio::io::Interest::WRITABLE, || {
+                    sendmmsg(socket, pending, use_gso)
+                })
                 .await
             {
                 Ok(count) => pending = &pending[count..],
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(error) if matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => {
-                    break;
+                    if !use_gso {
+                        break;
+                    }
+                    use_gso = false;
                 }
+                // A failed sendmmsg stopped at its first message. Retry a failed
+                // GSO group as individual datagrams without resending its predecessors.
+                Err(_) if use_gso && gso_group_len(pending) > 1 => use_gso = false,
                 // Match the individual-send behavior on datagram errors, including mixed MTUs.
                 Err(_) => pending = &pending[1..],
             }
@@ -476,24 +465,37 @@ async fn send(socket: &UdpSocket, packets: &[Datagram]) {
 }
 
 #[cfg(target_os = "linux")]
-fn gso_segments(packets: &[Datagram]) -> usize {
+fn gso_group_len(packets: &[Datagram]) -> usize {
+    const MIN_SEGMENTS: usize = 4;
     // Stay below the maximum UDP payload even when the configured MTU is large.
     const MAX_PAYLOAD: usize = 65507;
     let first = &packets[0];
-    if first.len == 0 {
-        return 0;
+    if packets.len() < MIN_SEGMENTS || first.len == 0 {
+        return 1;
     }
-    packets
-        .iter()
-        .take(MAX_PAYLOAD / first.len)
-        .take_while(|packet| packet.len == first.len && packet.destination == first.destination)
-        .count()
+    let mut len = 1;
+    let mut total = first.len;
+    for packet in &packets[1..] {
+        if packet.len == 0
+            || packet.len > first.len
+            || packet.destination != first.destination
+            || total + packet.len > MAX_PAYLOAD
+        {
+            break;
+        }
+        len += 1;
+        total += packet.len;
+        if packet.len < first.len {
+            // The kernel permits a shorter last segment only.
+            break;
+        }
+    }
+    if len >= MIN_SEGMENTS { len } else { 1 }
 }
 
 #[cfg(target_os = "linux")]
-fn send_gso(socket: &UdpSocket, packets: &[Datagram]) -> io::Result<()> {
+fn sendmmsg(socket: &UdpSocket, packets: &[Datagram], use_gso: bool) -> io::Result<usize> {
     use std::mem::{size_of, zeroed};
-    use std::os::fd::AsRawFd;
 
     const SEGMENT_BYTES: libc::c_uint = size_of::<u16>() as libc::c_uint;
     // SAFETY: CMSG_SPACE computes the buffer size for a u16 ancillary value.
@@ -503,67 +505,61 @@ fn send_gso(socket: &UdpSocket, packets: &[Datagram]) -> io::Result<()> {
         align: [libc::cmsghdr; 0],
         bytes: [u8; CONTROL_BYTES],
     }
-    let mut control = Control {
-        align: [],
-        bytes: [0; CONTROL_BYTES],
-    };
-    let segment_size = packets[0].len as u16;
-    let address = socket2::SockAddr::from(packets[0].destination);
-    // SAFETY: all-zero optional header fields and iovecs are valid until populated.
-    let mut header = unsafe { zeroed::<libc::msghdr>() };
+
+    let mut addresses: [Option<socket2::SockAddr>; BATCH_SIZE] = std::array::from_fn(|_| None);
+    // Zero is a valid initial value for the C headers. All pointers passed to the
+    // kernel below refer to the live addresses, control data, iovecs and packets.
+    let mut messages = [unsafe { zeroed::<libc::mmsghdr>() }; BATCH_SIZE];
     let mut vectors = [unsafe { zeroed::<libc::iovec>() }; BATCH_SIZE];
+    let vectors = &mut vectors[..packets.len()];
     for (vector, packet) in vectors.iter_mut().zip(packets) {
         *vector = libc::iovec {
             iov_base: packet.buffer.as_ptr().cast_mut().cast(),
             iov_len: packet.len,
         };
     }
-    header.msg_name = address.as_ptr().cast_mut().cast();
-    header.msg_namelen = address.len();
-    header.msg_iov = vectors.as_mut_ptr();
-    header.msg_iovlen = packets.len() as _;
-    header.msg_control = control.bytes.as_mut_ptr().cast();
-    header.msg_controllen = CONTROL_BYTES as _;
-    // SAFETY: the ancillary buffer is aligned and has space for the header
-    // and value. The address, iovecs and packets outlive the synchronous syscall.
-    let result = unsafe {
-        let cmsg = libc::CMSG_FIRSTHDR(&header);
-        (*cmsg).cmsg_len = libc::CMSG_LEN(SEGMENT_BYTES) as _;
-        (*cmsg).cmsg_level = libc::IPPROTO_UDP;
-        (*cmsg).cmsg_type = libc::UDP_SEGMENT;
-        libc::CMSG_DATA(cmsg)
-            .cast::<u16>()
-            .write_unaligned(segment_size);
-        libc::sendmsg(socket.as_raw_fd(), &header, libc::MSG_DONTWAIT)
-    };
-    if result < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn sendmmsg(socket: &UdpSocket, packets: &[Datagram]) -> io::Result<usize> {
-    use std::mem::zeroed;
-    use std::os::fd::AsRawFd;
-
-    let addresses: [Option<socket2::SockAddr>; BATCH_SIZE] =
-        std::array::from_fn(|index| packets.get(index).map(|packet| packet.destination.into()));
-    // Zero is a valid initial value for the C headers. All pointers passed to the
-    // kernel below refer to the live addresses, iovecs and immutable packet data.
-    let mut messages = [unsafe { zeroed::<libc::mmsghdr>() }; BATCH_SIZE];
-    let mut vectors = [unsafe { zeroed::<libc::iovec>() }; BATCH_SIZE];
-    for (index, packet) in packets.iter().enumerate() {
-        let address = addresses[index].as_ref().unwrap();
-        vectors[index] = libc::iovec {
-            iov_base: packet.buffer.as_ptr().cast_mut().cast(),
-            iov_len: packet.len,
+    // Every message must derive its iovec pointer from this one borrow.
+    let vectors_base = vectors.as_mut_ptr();
+    let mut controls: [Control; BATCH_SIZE] = std::array::from_fn(|_| Control {
+        align: [],
+        bytes: [0; CONTROL_BYTES],
+    });
+    let mut ends = [0; BATCH_SIZE];
+    let mut count = 0;
+    let mut start = 0;
+    while start < packets.len() {
+        let first = &packets[start];
+        let segments = if use_gso {
+            gso_group_len(&packets[start..])
+        } else {
+            1
         };
-        let header = &mut messages[index].msg_hdr;
+        let end = start + segments;
+
+        let address = addresses[count].insert(first.destination.into());
+        let header = &mut messages[count].msg_hdr;
         header.msg_name = address.as_ptr().cast_mut().cast();
         header.msg_namelen = address.len();
-        header.msg_iov = &mut vectors[index];
-        header.msg_iovlen = 1;
+        // SAFETY: start..end is within the initialized vectors slice.
+        header.msg_iov = unsafe { vectors_base.add(start) };
+        header.msg_iovlen = segments as _;
+        if segments > 1 {
+            header.msg_control = controls[count].bytes.as_mut_ptr().cast();
+            header.msg_controllen = CONTROL_BYTES as _;
+            // SAFETY: The aligned control buffer has space for the header and u16.
+            unsafe {
+                let cmsg = libc::CMSG_FIRSTHDR(header);
+                (*cmsg).cmsg_len = libc::CMSG_LEN(SEGMENT_BYTES) as _;
+                (*cmsg).cmsg_level = libc::IPPROTO_UDP;
+                (*cmsg).cmsg_type = libc::UDP_SEGMENT;
+                libc::CMSG_DATA(cmsg)
+                    .cast::<u16>()
+                    .write_unaligned(first.len as u16);
+            }
+        }
+        ends[count] = end;
+        count += 1;
+        start = end;
     }
     // SAFETY: the initialized headers and their backing storage remain valid
     // for the synchronous syscall. sendmmsg reads the packet data.
@@ -571,19 +567,77 @@ fn sendmmsg(socket: &UdpSocket, packets: &[Datagram]) -> io::Result<usize> {
         libc::sendmmsg(
             socket.as_raw_fd(),
             messages.as_mut_ptr(),
-            packets.len() as libc::c_uint,
+            count as libc::c_uint,
             libc::MSG_DONTWAIT,
         )
     };
     if result <= 0 {
         return Err(std::io::Error::last_os_error());
     }
-    Ok(result as usize)
+    // sendmmsg counts message descriptors. A GSO descriptor represents multiple datagrams.
+    Ok(ends[result as usize - 1])
 }
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gso_groups_keep_short_tails_and_destinations_separate() {
+        let destination = "127.0.0.1:51820".parse().unwrap();
+        let mut packets: Vec<_> = [80, 1400, 1400, 1400, 80, 1400, 1400, 1400, 1400]
+            .into_iter()
+            .map(|len| Datagram {
+                destination,
+                buffer: Vec::new(),
+                len,
+            })
+            .collect();
+        assert_eq!(gso_group_len(&packets), 1);
+        assert_eq!(gso_group_len(&packets[1..]), 4);
+        assert_eq!(gso_group_len(&packets[5..]), 4);
+        packets[3].destination.set_port(51821);
+        assert_eq!(gso_group_len(&packets[1..]), 1);
+        for packet in &mut packets[1..] {
+            packet.destination = destination;
+            packet.len = 9000;
+        }
+        assert_eq!(gso_group_len(&packets[1..]), 7);
+    }
+
+    #[tokio::test]
+    async fn mixed_batch_continues_after_a_datagram_error() {
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let destination = receiver.local_addr().unwrap();
+        let packets: Vec<_> = [80, 1400, 1400, 1400, 80, 65508, 1400, 1400, 1400, 1400]
+            .into_iter()
+            .enumerate()
+            .map(|(id, len)| Datagram {
+                destination,
+                buffer: vec![id as u8; len],
+                len,
+            })
+            .collect();
+        send(&sender, &packets).await;
+
+        let mut bytes = [0; 1600];
+        for packet in packets.iter().filter(|packet| packet.len <= 65507) {
+            let (received, source) = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                receiver.recv_from(&mut bytes),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(&bytes[..received], packet.buffer);
+            assert_eq!(source, sender.local_addr().unwrap());
+        }
+        assert_eq!(
+            receiver.try_recv_from(&mut bytes).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
 
     #[test]
     fn gro_record_can_span_poll_iterations_and_end_with_a_short_datagram() {
