@@ -23,6 +23,9 @@ impl Portal {
         let mut signals = ShutdownSignals::new()?;
         let tcp = self.listen_tcp_listeners()?;
         let endpoints = self.listen_endpoints()?;
+        if let super::forward::Outlet::WireGuard(outlet) = &forward.outbound {
+            outlet.start(&forward.shutdown);
+        }
         let stop = CancellationToken::new();
         let mut listeners = JoinSet::new();
         for listener in tcp {

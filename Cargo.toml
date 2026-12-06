@@ -10,10 +10,13 @@ readme = "README.md"
 [dependencies]
 aes = "0.9.4"
 anyhow = "1.0.104"
+base64 = "0.22.1"
+boringtun = "0.7.1"
 bytes = "1.12.1"
 chacha20 = "0.10.2"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 ctr = "0.10.1"
+fastrand = "2.4.1"
 futures-util = { version = "0.3.32", default-features = false, features = ["std", "async-await"] }
 getrandom = "0.4.3"
 h2 = "0.4.15"
@@ -33,6 +36,12 @@ rustls-native-certs = "0.8.5"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.1"
+smoltcp = { version = "0.14.0", default-features = false, features = [
+    "std", "async", "medium-ip", "socket-tcp", "socket-udp",
+    "proto-ipv4-fragmentation", "proto-ipv6",
+    "iface-max-addr-count-8", "fragmentation-buffer-size-65536",
+    "reassembly-buffer-size-65536",
+] }
 socket2 = "0.6.5"
 subtle = "2.6.1"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "sync", "signal"] }
@@ -42,6 +51,9 @@ url = "2.5.8"
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["test-util"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+quinn-udp = { version = "0.5.16", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [

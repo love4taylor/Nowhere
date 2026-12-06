@@ -53,6 +53,12 @@ impl Forwarder {
                     let (r, w, guard) = tunnel.into_parts();
                     Ok((r, w, Some(guard)))
                 }
+                Outlet::WireGuard(outlet) => {
+                    let (read, write) = outlet
+                        .dial_tcp(target, self.runtime.tcp_dial_timeout)
+                        .await?;
+                    Ok((read, write, None))
+                }
             }
         };
         let dialed = tokio::select! {

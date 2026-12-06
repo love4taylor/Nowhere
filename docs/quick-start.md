@@ -97,8 +97,16 @@ Both commands work without a terminal. Status reads one snapshot and exits.
 
 ## Choose the exit
 
-Portal forwards directly by default. Use a SOCKS5 upstream through `out`, or
-register a remote Egress with `out=egress`.
+Portal forwards directly by default. Use `out` to select a SOCKS5 upstream,
+[WireGuard](configuration.md#wireguard) or a registered Egress.
+
+To use WireGuard, start Portal with a client profile readable on the Portal
+host. The same Vector endpoint and local SOCKS5 listener apply. Pin the
+certificate from the new Portal start.
+
+```sh
+./target/release/nowhere "portal://KEY@*/tcp:2000/udp:2001?out=wireguard&wg=/etc/wireguard/client.conf"
+```
 
 | Next step | Guide |
 |---|---|

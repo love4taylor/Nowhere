@@ -26,7 +26,7 @@ One Rust binary brings the pieces together: **Vector** connects applications,
 | Capability | What you get |
 |---|---|
 | Encrypted transport | TLS or QUIC for TCP and UDP traffic |
-| Exit placement | Direct access, a SOCKS5 upstream or a remote Egress |
+| Exit placement | Direct access, SOCKS5, WireGuard or a remote Egress |
 | Standard ingress | Connect applications through SOCKS5 |
 | Optional built-in DNS | UDP/TCP DNS, DoH (HTTP/2 or HTTP/3)/DoT/DoQ, optimistic cache, fast fallback and TCP/UDP port-53 interception ([configuration](docs/configuration.md#built-in-dns)) |
 | Optional Morph | Shared-key masking of the transport wire image |
@@ -98,14 +98,15 @@ requirements are documented in the [ecosystem guide](docs/ecosystem.md).
 
 ## Architecture
 
-Vector connects applications to Portal. Portal forwards directly, through SOCKS5,
-or through an Egress that connects back to it. Arrows show connection establishment;
-traffic travels in both directions.
+Vector connects applications to Portal. Portal forwards directly, through SOCKS5
+or [WireGuard](docs/configuration.md#wireguard), or through an Egress that
+connects back to it. Arrows show connection establishment. Traffic travels in
+both directions.
 
 ```text
-+----------+   TLS / QUIC    +----------+  Direct / SOCKS5  +----------+
-|  Vector  |---------------->|  Portal  |------------------>|  Target  |
-+----------+                 +----------+                   +----------+
++----------+   TLS / QUIC    +----------+  Direct / SOCKS5 / WireGuard  +----------+
+|  Vector  |---------------->|  Portal  |------------------------------>|  Target  |
++----------+                 +----------+                               +----------+
                                    ^
                                    | TLS / QUIC
                              +----------+     TCP / UDP     +----------+

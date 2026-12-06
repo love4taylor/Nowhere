@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::common::{Logger, OutboundDialer};
 use crate::portal::egress::EgressRegistry;
+use crate::portal::wireguard::WireGuard;
 use crate::protocol::{FlowKind, SetupResult};
 use crate::transport::{Buffers, RateLimiter, Stats};
 
@@ -24,6 +25,7 @@ pub(crate) use incoming::Incoming;
 pub(crate) enum Outlet {
     Network(Arc<OutboundDialer>),
     Egress(Arc<EgressRegistry>),
+    WireGuard(Arc<WireGuard>),
 }
 
 pub(crate) struct Forwarder {

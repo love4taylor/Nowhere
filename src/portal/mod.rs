@@ -13,6 +13,7 @@ mod prehello;
 mod replay;
 mod runtime;
 mod setup;
+mod wireguard;
 
 use std::sync::Arc;
 

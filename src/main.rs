@@ -45,7 +45,10 @@ URL forms:
   nowhere://<key>@<host>:<port>[?<options>][#<name>]
 
 Service options:
-  out=<exit>          Portal direct (default), egress, or SOCKS5 address.
+  out=<exit>          Portal direct (default), egress, wireguard, or SOCKS5 address.
+  wg=<path>           WireGuard .conf file or directory, repeatable.
+  wg-strategy=<name>  fallback (default), random, leastPing, or leastLoad.
+  wg-probe=<ip:port>  Optional TCP health probe through each WireGuard tunnel.
   tls=1|2             Portal generated certificate or supplied PEM files.
   crt=<path>          Portal certificate chain when tls=2.
   key=<path>          Portal private key when tls=2.
@@ -73,7 +76,8 @@ Constraints:
   Vector and Egress paths each declare one carrier.
   out=egress accepts TLS/QUIC and rejects dial, dial4 and dial6.
   Shared keys require exactly 32 lowercase hex text characters.
-  Unknown parameters are ignored; first recognized duplicate wins.
+  Unknown parameters are ignored. Recognized duplicates use the first value
+  except for repeatable wg and single-use wg-strategy and wg-probe.
   Share links default to net=tcp and use the Morph defaults above.
   probe sends no target payload. fingerprint queries TCP/TLS only.
 

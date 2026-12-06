@@ -21,6 +21,7 @@ use tokio::time::Instant;
 
 use crate::common::{AddressFamily, DialPolicy, filter_addrs_for_family};
 
+use super::PlainDnsExchange;
 use super::config::{HttpOptions, Transport, UpstreamConfig};
 use super::health::{HealthState, ProbeOutcome};
 use super::http3::Http3Session;
@@ -91,6 +92,7 @@ pub(super) struct Upstream {
     http: HttpOptions,
     // Keep the provider alive: it owns the encrypted sessions' background tasks.
     provider: TokioRuntimeProvider,
+    plain_exchange: Option<PlainDnsExchange>,
     counters: Counters,
     health: std::sync::Mutex<HealthState>,
     pub(super) probe_needed: AtomicBool,
@@ -123,12 +125,18 @@ impl Upstream {
             next_slot: AtomicUsize::new(0),
             http,
             provider: TokioRuntimeProvider::new(),
+            plain_exchange: None,
             unhealthy: AtomicBool::new(false),
             counters: Counters::default(),
             health: std::sync::Mutex::new(HealthState::default()),
             probe_needed: AtomicBool::new(false),
             probe_wakeup: Notify::new(),
         }
+    }
+
+    pub(super) fn with_plain_exchange(mut self, exchange: Option<PlainDnsExchange>) -> Self {
+        self.plain_exchange = exchange;
+        self
     }
 
     pub(super) async fn prewarm(&self) {
@@ -297,6 +305,16 @@ impl Upstream {
     }
 
     async fn query_inner(&self, request: &Message) -> Result<Message> {
+        if let Some(exchange) = &self.plain_exchange {
+            // Tunnel resolvers are constructed with literal plaintext upstreams.
+            let address = SocketAddr::new(self.config.host.parse()?, self.config.port);
+            let response = exchange(address, request).await?;
+            validate_response(request, &response)?;
+            if response.metadata.truncation {
+                bail!("DNS upstream returned a truncated response");
+            }
+            return Ok(response);
+        }
         let start = self.next_slot.fetch_add(1, Ordering::Relaxed) % self.slots.len();
         let slot = (0..self.slots.len())
             .map(|offset| &self.slots[(start + offset) % self.slots.len()])
@@ -457,7 +475,7 @@ impl Upstream {
     }
 }
 
-pub(super) fn validate_response(request: &Message, response: &Message) -> Result<()> {
+pub(crate) fn validate_response(request: &Message, response: &Message) -> Result<()> {
     if response.metadata.message_type != MessageType::Response
         || response.metadata.op_code != request.metadata.op_code
         || response.queries != request.queries

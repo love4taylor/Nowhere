@@ -77,14 +77,27 @@ impl Portal {
             None
         };
         let dial = DialPolicy::from_query(&query)?;
-        let dns_config = crate::common::dns::DnsConfig::from_url(&url)?;
+        let dns_config = if out == "wireguard" {
+            crate::common::dns::DnsConfig::from_wireguard_url(&url)?
+        } else {
+            crate::common::dns::DnsConfig::from_url(&url)?
+        };
         let dns_effective = dns_config
             .as_ref()
             .map_or_else(String::new, |config| config.effective());
         let dns = dns_config
             .map(|config| crate::common::dns::DnsResolver::new(config, dial.clone()))
             .transpose()?;
-        let socks = if !matches!(out, "direct" | "egress") {
+        let wireguard = super::wireguard::WireGuard::from_url(
+            &url,
+            out == "wireguard",
+            dial.clone(),
+            dns.clone(),
+        )?;
+        let wireguard_effective = wireguard
+            .as_ref()
+            .map_or_else(String::new, |out| out.effective());
+        let socks = if !matches!(out, "direct" | "egress" | "wireguard") {
             SocksConfig::from_url(&url)?
         } else {
             None
@@ -103,7 +116,7 @@ impl Portal {
             morph_keys.is_some(),
         )?;
         let effective = format!(
-            "portal://{}?out={out_label}&tls={tls_mode}{}{}{}&{}&rate={rate}&etar={etar}{dns_effective}",
+            "portal://{}?out={out_label}{wireguard_effective}&tls={tls_mode}{}{}{}&{}&rate={rate}&etar={etar}{dns_effective}",
             endpoint.canonical(),
             if registry.is_some() {
                 String::new()
@@ -130,9 +143,10 @@ impl Portal {
             },
             MorphKeys::effective_query(morph_keys.as_ref())
         );
-        let outbound = match &registry {
-            Some(registry) => Outlet::Egress(registry.clone()),
-            None => Outlet::Network(Arc::new(
+        let outbound = match (&registry, wireguard) {
+            (Some(registry), _) => Outlet::Egress(registry.clone()),
+            (None, Some(wireguard)) => Outlet::WireGuard(wireguard),
+            (None, None) => Outlet::Network(Arc::new(
                 OutboundDialer::new(dial, socks).with_dns(dns.clone()),
             )),
         };

@@ -3,6 +3,7 @@
 
 //! UDP socket setup and whole-datagram relay across stream and QUIC transports.
 
+use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result};
@@ -12,13 +13,14 @@ use tokio_util::sync::CancellationToken;
 use crate::common::dns::{DnsResolver, DnsSocket};
 use crate::common::{OutboundUdpSocket, UdpSendState};
 use crate::portal::egress;
-use crate::protocol::{SetupResult, decode_target};
+use crate::portal::wireguard::WireGuardUdp;
+use crate::protocol::{SetupResult, Target, UDP_PACKET_MAX, decode_target};
 use crate::vector::{ReceivedUdpPacket, UdpTunnel, UdpTunnelReceiver};
 
 use super::{ActiveFlow, Forwarder, Incoming, Outlet};
 
 impl Forwarder {
-    async fn open_udp_target(&self) -> Result<UdpTarget> {
+    async fn open_udp_target(&self, first: Option<(Target, usize)>) -> Result<UdpTarget> {
         match &self.outbound {
             Outlet::Network(dialer) => dialer
                 .open_udp(self.runtime.udp_dial_timeout)
@@ -31,6 +33,13 @@ impl Forwarder {
             .await
             .context("Egress UDP setup timeout")?
             .map(UdpTarget::Tunnel),
+            Outlet::WireGuard(outlet) => {
+                let (target, size) = first.context("WireGuard UDP requires its first datagram")?;
+                outlet
+                    .open_udp(target, size, self.runtime.udp_dial_timeout)
+                    .await
+                    .map(UdpTarget::WireGuard)
+            }
         }
     }
 
@@ -40,12 +49,14 @@ impl Forwarder {
         cancel: CancellationToken,
     ) -> Result<()> {
         let mut target = None;
-        if !self.dns.as_ref().is_some_and(|dns| dns.hijack_enabled()) {
+        if !matches!(self.outbound, Outlet::WireGuard(_))
+            && !self.dns.as_ref().is_some_and(|dns| dns.hijack_enabled())
+        {
             let dialed = tokio::select! {
                 _ = cancel.cancelled() => return Ok(()),
                 _ = self.shutdown.cancelled() => return Ok(()),
                 closed = incoming.closed() => { closed?; return Ok(()); },
-                result = self.open_udp_target() => result,
+                result = self.open_udp_target(None) => result,
             };
             match dialed {
                 Ok(dialed) => target = Some(dialed),
@@ -104,16 +115,19 @@ impl Forwarder {
 enum UdpTarget {
     Network(OutboundUdpSocket),
     Tunnel(UdpTunnel),
+    WireGuard(WireGuardUdp),
 }
 
 enum TargetSender<'a> {
     Network(&'a OutboundUdpSocket),
     Tunnel(&'a mut crate::vector::UdpTunnelSender),
+    WireGuard(&'a WireGuardUdp),
 }
 
 enum TargetReceiver<'a> {
     Network(&'a OutboundUdpSocket),
     Tunnel(&'a mut crate::vector::UdpTunnelReceiver),
+    WireGuard(&'a WireGuardUdp),
 }
 
 impl UdpTarget {
@@ -127,6 +141,10 @@ impl UdpTarget {
                 let (s, r) = tunnel.split_mut();
                 (TargetSender::Tunnel(s), TargetReceiver::Tunnel(r))
             }
+            Self::WireGuard(socket) => (
+                TargetSender::WireGuard(socket),
+                TargetReceiver::WireGuard(socket),
+            ),
         }
     }
 }
@@ -136,6 +154,7 @@ impl TargetSender<'_> {
         match self {
             Self::Network(socket) => Ok(socket.send(payload, state).await),
             Self::Tunnel(sender) => sender.send(payload).await,
+            Self::WireGuard(socket) => Ok(socket.send(payload).await),
         }
     }
 }
@@ -149,6 +168,10 @@ impl TargetReceiver<'_> {
                 Ok(Some(ReceivedUdpPacket::Buffered(0..buffer.len())))
             }
             Self::Tunnel(receiver) => receiver.recv_into(buffer).await,
+            Self::WireGuard(socket) => {
+                socket.recv_into(buffer).await?;
+                Ok(Some(ReceivedUdpPacket::Buffered(0..buffer.len())))
+            }
         }
     }
 }
@@ -171,31 +194,65 @@ async fn relay_udp(
     let (cancel_tx, cancel_rx) = oneshot::channel::<CancellationToken>();
     let mut input_buffer = Vec::new();
     let upload = async {
+        let wireguard = matches!(forward.outbound, Outlet::WireGuard(_));
         let mut state = UdpSendState::default();
-        let first = if target.is_none() {
-            let Some(packet) =
-                next_outbound(forward, recv, &mut input_buffer, dns, &activity).await?
-            else {
-                return Ok(());
+        let mut first = None;
+        let mut queued: VecDeque<(ReceivedUdpPacket, Vec<u8>)> = VecDeque::new();
+        let mut queued_bytes = 0;
+        while target.is_none() {
+            let (packet, buffer) = if let Some((packet, buffer)) = queued.pop_front() {
+                queued_bytes -= packet.len();
+                (packet, buffer)
+            } else {
+                let Some(packet) =
+                    next_outbound(forward, recv, &mut input_buffer, dns, &activity).await?
+                else {
+                    return Ok(());
+                };
+                (packet, std::mem::take(&mut input_buffer))
             };
-            let first = packet.payload(&input_buffer).to_vec();
-            let dial = forward.open_udp_target();
+            let payload = packet.payload(&buffer);
+            let destination = if wireguard {
+                let Ok((target, offset)) = decode_target(payload) else {
+                    continue;
+                };
+                Some((target, payload.len() - offset))
+            } else {
+                None
+            };
+            let dial = forward.open_udp_target(destination);
             tokio::pin!(dial);
-            // Retain the first ordinary packet while keeping DNS available during setup.
-            *target = loop {
+            // Leave traffic in the carrier during WireGuard setup unless we need to serve
+            // host-side DNS. In that case queue ordinary packets and stop at the limits.
+            let result = loop {
                 tokio::select! {
                     biased;
-                    result = &mut dial => break result.ok(),
-                    packet = recv.recv_into(&mut input_buffer) => {
+                    result = &mut dial => break result,
+                    packet = recv.recv_into(&mut input_buffer),
+                    if !wireguard || (dns.is_some() && queued.len() < 16 && queued_bytes < UDP_PACKET_MAX) => {
                         let Some(packet) = packet? else { return Ok(()) };
-                        intercept_udp(forward, dns, &activity, packet.payload(&input_buffer)).await;
+                        if !intercept_udp(forward, dns, &activity, packet.payload(&input_buffer)).await
+                            && wireguard
+                        {
+                            queued_bytes += packet.len();
+                            queued.push_back((packet, std::mem::take(&mut input_buffer)));
+                        }
                     }
                 }
             };
-            target.as_ref().map(|_| first)
-        } else {
-            None
-        };
+            match result {
+                Ok(dialed) => {
+                    *target = Some(dialed);
+                    first = Some((packet, buffer));
+                }
+                Err(error) if wireguard => {
+                    forward
+                        .logger
+                        .error(format_args!("WireGuard UDP setup failed: {error:#}"));
+                }
+                Err(_) => break,
+            }
+        }
         let Some(target) = target.as_mut() else {
             while next_outbound(forward, recv, &mut input_buffer, dns, &activity)
                 .await?
@@ -208,10 +265,11 @@ async fn relay_udp(
         }
         let (mut target_send, target_recv) = target.split_mut();
         let _ = receiver_tx.send(target_recv);
-        if let Some(payload) = first
-            && target_send.send(&payload, &mut state).await?
-        {
-            record_udp_upload(forward, &activity, payload.len());
+        for (packet, buffer) in first.into_iter().chain(queued) {
+            let payload = packet.payload(&buffer);
+            if target_send.send(payload, &mut state).await? {
+                record_udp_upload(forward, &activity, payload.len());
+            }
         }
         while let Some(packet) =
             next_outbound(forward, recv, &mut input_buffer, dns, &activity).await?

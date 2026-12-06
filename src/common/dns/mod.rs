@@ -33,10 +33,13 @@ use cache::Cache;
 pub(crate) use config::DnsConfig;
 pub(crate) use hijack::DnsSocket;
 use upstream::Upstream;
+pub(crate) use upstream::validate_response;
 
 type Outcome = Option<Result<Arc<Vec<u8>>, Arc<str>>>;
 type Flight = watch::Receiver<Outcome>;
 type Attempt = BoxFuture<'static, (usize, Result<Message>)>;
+pub(crate) type PlainDnsExchange =
+    Arc<dyn for<'a> Fn(SocketAddr, &'a Message) -> BoxFuture<'a, Result<Message>> + Send + Sync>;
 
 pub(crate) struct DnsResolver {
     config: DnsConfig,
@@ -86,6 +89,24 @@ impl DnsResolver {
         policy: DialPolicy,
         tls: Arc<rustls::ClientConfig>,
     ) -> Result<Arc<Self>> {
+        Self::build(config, policy, tls, None)
+    }
+
+    pub(crate) fn for_tunnel(config: DnsConfig, exchange: PlainDnsExchange) -> Result<Arc<Self>> {
+        Self::build(
+            config,
+            DialPolicy::default(),
+            upstream::client_config(false)?,
+            Some(exchange),
+        )
+    }
+
+    fn build(
+        config: DnsConfig,
+        policy: DialPolicy,
+        tls: Arc<rustls::ClientConfig>,
+        exchange: Option<PlainDnsExchange>,
+    ) -> Result<Arc<Self>> {
         let upstreams = config
             .primary
             .iter()
@@ -93,14 +114,17 @@ impl DnsResolver {
             .cloned()
             .enumerate()
             .map(|(index, upstream)| {
-                Arc::new(Upstream::new(
-                    index,
-                    upstream,
-                    policy.clone(),
-                    tls.clone(),
-                    config.timeout,
-                    config.http.clone(),
-                ))
+                Arc::new(
+                    Upstream::new(
+                        index,
+                        upstream,
+                        policy.clone(),
+                        tls.clone(),
+                        config.timeout,
+                        config.http.clone(),
+                    )
+                    .with_plain_exchange(exchange.clone()),
+                )
             })
             .collect();
         Ok(Arc::new(Self {
@@ -125,6 +149,14 @@ impl DnsResolver {
 
     pub(crate) fn hijack_enabled(&self) -> bool {
         self.config.hijack
+    }
+
+    pub(crate) async fn probe_route(&self) -> Result<()> {
+        let mut request = Message::query();
+        request.metadata.recursion_desired = true;
+        request.queries.push(self.config.probe_target.clone());
+        self.exchange(request).await?;
+        Ok(())
     }
 
     /// Always produces a DNS response to a syntactically valid query, including SERVFAIL.

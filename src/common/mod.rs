@@ -33,8 +33,8 @@ pub(crate) use lifecycle::ShutdownSignals;
 pub use logger::Logger;
 pub use network::bind_udp_addrs;
 pub(crate) use network::{
-    configure_tcp_listener, dial_tcp_with_policy, filter_addrs_for_family, is_normal_close,
-    resolve_bind_addrs,
+    configure_tcp_listener, dial_tcp_candidates, dial_tcp_with_policy, filter_addrs_for_family,
+    is_normal_close, resolve_bind_addrs,
 };
 pub(crate) use socks::{
     COMMAND_BIND, COMMAND_CONNECT, COMMAND_UDP_ASSOCIATE, OutboundDialer, OutboundUdpSocket,

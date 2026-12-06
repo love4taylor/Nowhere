@@ -8,6 +8,7 @@ Configure listeners, transport selection and a fixed exit with service URLs.
 - [Endpoints](#endpoints)
 - [Share links](#share-links)
 - [Portal URL](#portal-url)
+  - [WireGuard](#wireguard)
 - [Vector URL](#vector-url)
 - [Egress URL](#egress-url)
 - [Built-in DNS](#built-in-dns)
@@ -126,7 +127,10 @@ Portal listens on `ENDPOINT` and uses one fixed `out` for all Flows.
 
 | Parameter | Accepted value | Default | Purpose |
 |---|---|---|---|
-| `out` | `direct`, `egress` or `[USER:PASS@]HOST:PORT` | `direct` | Direct target access, registered Egress or a SOCKS5 upstream |
+| `out` | `direct`, `egress`, `wireguard` or `[USER:PASS@]HOST:PORT` | `direct` | Direct target access, registered Egress, a WireGuard tunnel or a SOCKS5 upstream |
+| `wg` | Repeatable path to a WireGuard configuration file or directory | Absent | Profiles for `out=wireguard` |
+| `wg-strategy` | `fallback`, `random`, `leastPing` or `leastLoad` | `fallback` | Select a WireGuard profile for each new Flow |
+| `wg-probe` | IP literal and TCP port | Automatic | Override the WireGuard health probe target |
 | `prefer` | `ipv4` or `ipv6` | Omitted | Override the first address family for DNS-resolved Portal outbound connections |
 | `tcp-concurrent` | `0` or `1` | `0` | Race eligible outbound TCP addresses within each address family |
 | `tls` | `1` or `2` | `1` | Generated certificate (`1`) or supplied PEM files (`2`) for TLS and QUIC |
@@ -144,6 +148,101 @@ Portal listens on `ENDPOINT` and uses one fixed `out` for all Flows.
 `out=egress` accepts Egress on any enabled TLS or QUIC listener and conflicts
 with explicit `dial`, `dial4`, `dial6`, `prefer` or `tcp-concurrent`, including their default values.
 See [Egress](egress.md) for registration and offline behavior.
+
+### WireGuard
+
+Set `out=wireguard` and pass one or more standard WireGuard client configuration
+files. Repeat `wg` to supply more paths, or supply a directory to load its
+immediate `.conf` files in filename order. Portal uses each distinct file once,
+in the order supplied. Percent-encode reserved characters in paths.
+
+```sh
+nowhere 'portal://KEY@*:2000?out=wireguard&wg=/etc/wireguard/primary.conf&wg=/etc/wireguard/backup.conf&wg-strategy=fallback'
+nowhere 'portal://KEY@*:2000?out=wireguard&wg=/etc/wireguard/outlets&wg-strategy=leastLoad'
+```
+
+Each profile runs in userspace with BoringTun and has its own addresses, peers,
+routes and DNS cache. It uses host UDP sockets without a TUN interface.
+`dial`, `dial4` and `dial6` control the source binding of those sockets. Portal
+resolves endpoint hostnames with the host resolver before establishing the
+tunnel. It leaves host routes and resolver settings untouched and ignores
+`Table`, `FwMark`, `SaveConfig` and wg-quick hooks.
+
+| Section | Required settings | Optional settings |
+|---|---|---|
+| `[Interface]` | `PrivateKey`, `Address` | `DNS`, `MTU`, `ListenPort` |
+| Each `[Peer]` | `PublicKey`, `Endpoint`, `AllowedIPs` | `PresharedKey`, `PersistentKeepalive` |
+
+A profile requires at least one peer. Portal uses `AllowedIPs` for
+longest-prefix routing and validates the source of incoming packets against
+that route. Assign a distinct port to each profile that sets `ListenPort` to
+a nonzero value.
+
+#### Tunnel MTU
+
+An explicit `MTU` takes precedence. The supported range is `576..=9000` for
+IPv4-only profiles and `1280..=9000` for profiles with an IPv6 address.
+
+On Linux with `MTU` omitted, Portal gives the initial endpoint hostname
+lookups up to 500 ms, then queries the kernel for the route MTUs available
+for the resolved addresses and IP literals. It selects the smallest available
+route MTU minus 80 bytes, capped at 1420. For example, a route MTU of 1400
+gives a tunnel MTU of 1320. If the result is below the supported minimum,
+Portal logs a warning and uses the minimum. If no route MTU is available, or
+on other platforms, the default is 1420.
+
+The lookup sends no path-probe packets. Portal logs the automatic choice on
+Linux and uses that MTU for the lifetime of the tunnel, including after
+endpoint DNS refreshes. The tunnel MTU governs the inner IP packets. It is
+independent of the Vector-to-Portal QUIC carrier's path MTU. Large outgoing
+IPv4 UDP datagrams can be fragmented inside the tunnel. Outgoing IPv6 UDP
+payloads are limited to the tunnel MTU minus 48 bytes for the IP and UDP
+headers.
+
+#### UDP receive offload
+
+Linux enables UDP GRO on the WireGuard receive sockets by default. Set
+`NOW_WIREGUARD_UDP_GRO=0` in the Portal process environment to disable it for
+all of its profiles. The kernel and receive path determine whether packets
+are actually coalesced. Portal falls back to its standard receiver when the
+required socket support is unavailable.
+
+#### Profile selection
+
+| Strategy | Selection |
+|---|---|
+| `fallback` | Try profiles in configuration order, giving profiles with a failed health probe lower priority |
+| `random` | Randomize eligible profiles, giving profiles with a failed health probe lower priority |
+| `leastPing` | Prefer the lowest RTT from each profile's latest probe |
+| `leastLoad` | Prefer lower RTT deviation, then lower mean RTT, fewer failures and more samples over the last eight probes |
+
+Both RTT-based strategies rank profiles whose latest probe succeeded ahead of
+unprobed profiles and profiles whose latest probe failed. `leastLoad` estimates
+load from probe timing.
+
+With multiple profiles or an explicit `wg-probe`, Portal probes at startup and
+again 15 seconds after each attempt, with a 3-second budget per attempt.
+`wg-probe` selects a TCP destination such as `wg-probe=192.0.2.10:443`.
+Without an override, Portal probes that profile's tunnel DNS when available.
+With no tunnel DNS resolver, it probes TCP port 443 at `1.1.1.1` or
+`2606:4700:4700::1111` if routed, or measures an authenticated WireGuard
+handshake if neither is routed. TCP setup tries the next profile on failure
+within the dial deadline. The first valid UDP datagram that needs the tunnel
+selects a profile that can carry its payload. The UDP Flow stays on that
+profile to preserve its source.
+
+#### DNS
+
+Explicit Portal `dns=` settings take priority for target resolution and
+port-53 interception and use the existing host-side DNS transport. Otherwise,
+Portal uses the selected profile's `DNS` servers through that tunnel. A
+profile DNS server needs a matching tunnel address family and an
+`AllowedIPs` route. Single-label targets try the profile's search domains
+before the bare name. `dns-fallback` requires an explicit Portal `dns=` list.
+`dns-hijack=0` disables interception while preserving target resolution.
+With neither a manual DNS upstream nor a routed profile DNS server, that
+profile can forward IP literals and clients can query a DNS server directly
+through the tunnel.
 
 ### Target source selection
 
@@ -268,22 +367,24 @@ use automatic source selection.
 ## Startup logs
 
 Startup logs show role URLs with explicit defaults. Shared Key, SOCKS
-credentials, `crt`, `key` and unknown options are omitted. Portal with
+credentials, `crt`, `key`, WireGuard paths and unknown options are omitted.
+WireGuard logs show the profile count and selection strategy. Portal with
 `out=egress` also omits source-binding parameters. These redacted URLs are
 diagnostic views. They show the effective `morph` and include `grade` and
 `cipher` when Morph is enabled.
 
 ## Built-in DNS
 
-Portal and Egress can run an embedded forwarding resolver. It is
-disabled unless `dns` is configured. Once enabled, `dns-hijack=1` is the default:
+Portal and Egress can run an embedded forwarding resolver. It uses explicit
+`dns` upstreams or the selected [WireGuard profile](#wireguard)'s DNS servers.
+When a resolver is available, `dns-hijack=1` is the default:
 the resolver answers authenticated TCP requests and individual UDP datagrams
 addressed to port 53, including IPv4, IPv6 and domain destinations. Intercepted
 requests bypass the original destination. UDP replies carry the address from
 the request. The same UDP flow can carry ordinary datagrams through the selected
 outlet.
 
-TCP interception precedes outlet setup. With UDP interception enabled, regular
+Explicit DNS interception takes precedence over outlet setup. With explicit UDP interception enabled, regular
 outlet setup starts at the first ordinary datagram. The flow holds that packet
 during setup and drops further ordinary datagrams until the outlet is ready.
 The flow keeps answering DNS while setup is pending or if it fails. Configure
@@ -293,7 +394,7 @@ both TLS and QUIC and applies to plain DNS sent through Nowhere.
 
 | Parameter | Default | Meaning / bounds |
 |---|---|---|
-| `dns` | Disabled | Comma-separated primary DNS upstream URLs; required with any DNS option |
+| `dns` | Selected WireGuard profile's DNS servers, if available | Comma-separated primary DNS upstream URLs |
 | `dns-fallback` | Absent | Comma-separated fallback URLs; at most 8 upstreams total |
 | `dns-hijack` | `1` | `1`: intercept TCP/UDP target port 53; `0`: retain normal forwarding |
 | `dns-cache-size` | `4096` | Maximum cached entries, `1..=65536` |
@@ -314,18 +415,22 @@ Upstreams use `https://HOST[:443]/dns-query` (DoH over HTTP/2),
 `udp://HOST[:53]` or `tcp://HOST[:53]` (traditional plaintext DNS).
 Encrypted transports validate certificates against the system trust store and
 match `HOST`. There is no insecure mode or implicit downgrade to plaintext.
-Plaintext is used only for explicitly configured `udp://` or `tcp://` entries;
-encrypted and plaintext entries may be mixed in primary/fallback lists.
-Encrypted and TCP sessions are reused; TCP sockets use TCP_NODELAY. Upstream
-requests connect directly from the resolver host, obey its `dial`/`dial4`/`dial6` and address preference, and do not traverse
-the fixed SOCKS5/Egress outlet.
+Plaintext upstreams come from explicit `udp://` and `tcp://` entries or from a
+WireGuard profile's DNS list. Explicit primary and fallback lists may contain
+both encrypted and plaintext upstreams.
+Explicit upstreams connect directly from the resolver host and obey its
+`dial`/`dial4`/`dial6` and address preference. Their encrypted and TCP sessions
+are reused, and their TCP sockets use TCP_NODELAY. Profile DNS uses the selected
+WireGuard tunnel and retries a truncated UDP response over TCP at the same
+server.
 
-Traditional TCP DNS multiplexes up to 128 in-flight questions on one connection,
-matches replies by transaction ID, and reconnects once if a reused connection
-fails within the original deadline. UDP uses a fresh randomized transaction ID
-and source port per request, verifies the reply source and question, and ignores
-mismatched replies. A UDP response with TC set is retried over TCP at the same
-upstream IP and port, reusing that TCP connection for later truncated replies.
+For host-side upstreams, traditional TCP DNS multiplexes up to 128 in-flight
+questions on one connection, matches replies by transaction ID and reconnects
+once if a reused connection fails within the original deadline. UDP uses a
+fresh randomized transaction ID and source port per request, verifies the
+reply source and question, and ignores mismatched replies. A UDP response
+with TC set is retried over TCP at the same upstream IP and port, reusing
+that TCP connection for later truncated replies.
 UDP, TCP setup and the full reply share one `dns-timeout` budget. A TCP retry
 failure continues the normal fallback race. Upstream UDP size is bounded by the
 query's advertised EDNS payload size (512 bytes without EDNS); the client's
@@ -452,7 +557,10 @@ A dash means that the role does not recognize the parameter.
 | Parameter | Accepted value | Default | Portal | Vector | Egress |
 |---|---|---|:---:|:---:|:---:|
 | `in` | `[USER:PASS@]HOST:PORT` | Required for Vector service | — | Yes | — |
-| `out` | `direct`, `egress`, `[USER:PASS@]HOST:PORT` | `direct` | Yes | — | — |
+| `out` | `direct`, `egress`, `wireguard`, `[USER:PASS@]HOST:PORT` | `direct` | Yes | — | — |
+| `wg` | WireGuard configuration file or directory, repeatable | Absent | Yes | — | — |
+| `wg-strategy` | `fallback`, `random`, `leastPing`, `leastLoad` | `fallback` | Yes | — | — |
+| `wg-probe` | TCP probe IP and port | Automatic | Yes | — | — |
 | `tls` | `1`, `2` | `1` | Yes | — | — |
 | `crt` | Certificate-chain PEM path | Absent | Yes | — | — |
 | `key` | Private-key PEM path | Absent | Yes | — | — |
@@ -468,8 +576,8 @@ A dash means that the role does not recognize the parameter.
 | `cipher` | `chacha`, `aes` | `aes` | Yes | Yes | Yes |
 | `rate` | `0..=2147483647` Mbps | `0` | Yes | Yes | Yes |
 | `etar` | `0..=2147483647` Mbps | `0` | Yes | Yes | Yes |
-| `dns`, `dns-fallback` | Encrypted upstream URL list | Disabled / absent | Yes | — | Yes |
-| `dns-hijack` | `0`, `1` | `1` with `dns` | Yes | — | Yes |
+| `dns`, `dns-fallback` | DNS upstream URL list | See [Built-in DNS](#built-in-dns) | Yes | — | Yes |
+| `dns-hijack` | `0`, `1` | `1` with DNS upstreams | Yes | — | Yes |
 | DNS cache, timeout and failover options | See [Built-in DNS](#built-in-dns) | See above | Yes | — | Yes |
 
 ## Rate limits
@@ -516,6 +624,7 @@ and Egress, including configurations that do not use TLS Egress registrations.
 | `NOW_EGRESS_TLS_POOL_MAX` | `128` | Maximum TLS Egress pending connections per process |
 | `NOW_PORTAL_TLS_IDLE_MAX` | `128` | Portal-wide TLS Egress pending capacity |
 | `NOW_TRANSPORT_MEMORY_PROFILE` | `throughput` | QUIC window profile |
+| `NOW_WIREGUARD_UDP_GRO` | `1` on Linux | [WireGuard UDP receive offload](#udp-receive-offload). Set `0` to disable GRO. |
 | `NOW_MORPH_TCP_PRELUDE` | `fade` | [Morph TCP Prelude policy](#tcp-morph-prelude): `fade`, `full8` or `low7` |
 | `NOW_MORPH_UDP_PRELUDE` | `fade` | [Morph UDP Prelude policy](#udp-morph-prelude): `fade`, `full8` or `low7` |
 

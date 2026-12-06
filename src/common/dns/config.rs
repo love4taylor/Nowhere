@@ -139,21 +139,52 @@ pub(crate) struct DnsConfig {
 }
 
 impl DnsConfig {
+    pub(crate) fn for_tunnel(url: &Url, servers: &[IpAddr]) -> Result<Self> {
+        let upstreams = servers
+            .iter()
+            .map(|ip| UpstreamConfig {
+                transport: Transport::Udp,
+                host: ip.to_string(),
+                port: 53,
+                path: String::new(),
+                bootstrap: Some(*ip),
+            })
+            .collect();
+        Self::from_query(query_first(url, PARAMETERS)?, Some(upstreams))?
+            .context("missing tunnel DNS configuration")
+    }
+
     pub(crate) fn from_url(url: &Url) -> Result<Option<Self>> {
+        Self::from_query(query_first(url, PARAMETERS)?, None)
+    }
+
+    pub(crate) fn from_wireguard_url(url: &Url) -> Result<Option<Self>> {
         let query = query_first(url, PARAMETERS)?;
-        let Some(raw) = query.get("dns") else {
-            if !query.is_empty() {
-                bail!("dns is required with DNS options");
+        if !query.contains_key("dns") {
+            if query.contains_key("dns-fallback") {
+                bail!("dns is required with dns-fallback");
             }
             return Ok(None);
-        };
+        }
+        Self::from_query(query, None)
+    }
+
+    fn from_query(
+        query: std::collections::HashMap<String, String>,
+        tunnel_upstreams: Option<Vec<UpstreamConfig>>,
+    ) -> Result<Option<Self>> {
         let list = |raw: &str| -> Result<Vec<UpstreamConfig>> {
             if raw.is_empty() {
                 bail!("DNS upstream list must not be empty");
             }
             raw.split(',').map(UpstreamConfig::parse).collect()
         };
-        let primary = list(raw)?;
+        let primary = match (query.get("dns"), tunnel_upstreams) {
+            (_, Some(upstreams)) => upstreams,
+            (Some(raw), None) => list(raw)?,
+            (None, None) if query.is_empty() => return Ok(None),
+            (None, None) => bail!("dns is required with DNS options"),
+        };
         let fallback = query
             .get("dns-fallback")
             .map(|s| list(s))

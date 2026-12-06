@@ -141,7 +141,7 @@ pub(super) async fn connect_tcp_candidates(
 }
 
 /// The caller enforces the shared deadline, including time spent resolving addresses.
-pub(super) async fn dial_tcp_candidates<T, F: Future<Output = Result<T>>>(
+pub(crate) async fn dial_tcp_candidates<T, F: Future<Output = Result<T>>>(
     policy: &DialPolicy,
     addresses: Vec<SocketAddr>,
     deadline: Instant,
